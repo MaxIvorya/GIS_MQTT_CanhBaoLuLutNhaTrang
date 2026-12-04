@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cảnh báo vùng lũ lụt Nha Trang - Real-time GIS</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Cảnh báo vùng lũ lụt Nha Trang</h1>
+    <div class="status">
+      <span id="conn" class="pill off">Mất kết nối</span>
+      <span id="latency" class="pill">Độ trễ: -</span>
+    </div>
+  </header>
+
+  <main>
+    <div id="map"></div>
+
+    <aside>
+      <section>
+        <h2>Tổng quan</h2>
+        <div class="counts">
+          <div class="count normal"><b id="c-normal">0</b><span>Bình thường</span></div>
+          <div class="count warning"><b id="c-warning">0</b><span>Cảnh báo</span></div>
+          <div class="count critical"><b id="c-critical">0</b><span>Ngập nặng</span></div>
+        </div>
+      </section>
+
+      <section>
+        <h2>Kịch bản giả lập</h2>
+        <div class="btns" id="scenario-btns">
+          <button data-s="auto">Tự động</button>
+          <button data-s="normal">Bình thường</button>
+          <button data-s="heavy_rain">Mưa lớn</button>
+        </div>
+      </section>
+
+      <section>
+        <h2>Danh sách cảnh báo</h2>
+        <ul id="alerts" class="list"></ul>
+      </section>
+
+      <section>
+        <h2>Tất cả trạm</h2>
+        <label class="filter">Lọc theo mức:
+          <select id="filter">
+            <option value="ALL">Tất cả</option>
+            <option value="NORMAL">Bình thường</option>
+            <option value="WARNING">Cảnh báo</option>
+            <option value="CRITICAL">Ngập nặng</option>
+          </select>
+        </label>
+        <ul id="stations" class="list"></ul>
+      </section>
+
+      <section class="legend">
+        <h2>Chú giải</h2>
+        <div><i style="background:#16a34a"></i> Bình thường (&lt; 20 cm)</div>
+        <div><i style="background:#d97706"></i> Cảnh báo (20 - 50 cm)</div>
+        <div><i style="background:#dc2626"></i> Ngập nặng (&gt; 50 cm)</div>
+        <div><i style="background:#6b7280"></i> Chưa có dữ liệu</div>
+      </section>
+    </aside>
+  </main>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
