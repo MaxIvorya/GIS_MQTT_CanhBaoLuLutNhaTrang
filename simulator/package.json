@@ -1,0 +1,9 @@
+{
+  "name": "flood-simulator",
+  "version": "1.0.0",
+  "description": "Giả lập 5 trạm đo mực nước/lượng mưa tại Nha Trang gửi qua MQTT",
+  "main": "src/simulator.js",
+  "scripts": { "start": "node src/simulator.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "mqtt": "^5.10.0" }
+}
