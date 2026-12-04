@@ -1,0 +1,67 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: flood_mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto_data:/mosquitto/data
+
+  postgis:
+    image: postgis/postgis:16-3.4
+    container_name: flood_postgis
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: flood_db
+      POSTGRES_USER: flood_user
+      POSTGRES_PASSWORD: flood_pass
+    ports:
+      - "5433:5432"   # cổng 5433 trên máy host để tránh trùng PostgreSQL cài sẵn
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./init-db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flood_user -d flood_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    container_name: flood_backend
+    restart: unless-stopped
+    depends_on:
+      postgis:
+        condition: service_healthy
+      mosquitto:
+        condition: service_started
+    environment:
+      PORT: 3000
+      MQTT_URL: mqtt://mosquitto:1883
+      PGHOST: postgis
+      PGPORT: 5432
+      PGDATABASE: flood_db
+      PGUSER: flood_user
+      PGPASSWORD: flood_pass
+      FRONTEND_DIR: /app/frontend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app/frontend:ro
+
+  simulator:
+    build: ./simulator
+    container_name: flood_simulator
+    restart: unless-stopped
+    depends_on:
+      - mosquitto
+    environment:
+      MQTT_URL: mqtt://mosquitto:1883
+      SCENARIO: auto
+      PUBLISH_INTERVAL_MS: 1500
+
+volumes:
+  mosquitto_data:
+  pg_data:
