@@ -1,16 +1,42 @@
 'use strict';
 
 /**
- * Backend: MQTT -> kiểm tra hợp lệ -> phân loại cảnh báo -> lưu PostGIS -> đẩy WebSocket.
- * Đồng thời phục vụ giao diện web (thư mục frontend) và một số REST API đơn giản.
+ * Dịch vụ xử lý nhận bản tin MQTT, phân loại cảnh báo, lưu vào PostGIS rồi gửi cập nhật qua WebSocket.
+ * Tiến trình này cũng phục vụ giao diện web và các REST API của hệ thống.
  */
 
 const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '..', '..', '.env') });
 const http = require('http');
 const express = require('express');
 const { WebSocketServer, WebSocket } = require('ws');
 const mqtt = require('mqtt');
 const { Pool } = require('pg');
+const {
+  API_SOURCE,
+  WeatherApiError,
+  assessForecastRisk,
+  formatWeatherError,
+  normalizeForecast,
+  requestForecast,
+  shouldEmitWeatherAlert,
+} = require('./weather');
+const {
+  ensureWeatherSchema,
+  listWeatherForecasts,
+  loadLatestWeatherForecast,
+  saveWeatherForecast,
+} = require('./weather-store');
+
+function envNumber(name, fallback) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function envWindowHours() {
+  const hours = envNumber('WEATHER_ALERT_WINDOW_HOURS', 24);
+  return [1, 3, 12, 24].includes(hours) ? hours : 24;
+}
 
 // ---------------------------------------------------------------- Cấu hình
 const cfg = {
@@ -26,24 +52,50 @@ const cfg = {
     user: process.env.PGUSER || 'flood_user',
     password: process.env.PGPASSWORD || 'flood_pass',
   },
+  weather: {
+    apiUrl: process.env.WEATHER_API_URL || 'https://apibox.io.vn/v1/weather',
+    apiKey: process.env.WEATHER_API_KEY || '',
+    lat: envNumber('WEATHER_LAT', 12.245),
+    lon: envNumber('WEATHER_LON', 109.19),
+    days: Math.min(Math.max(envNumber('WEATHER_DAYS', 1), 1), 9),
+    timeoutMs: Math.max(envNumber('WEATHER_REQUEST_TIMEOUT_MS', 10000), 1000),
+    pollIntervalMs: Math.max(envNumber('WEATHER_POLL_INTERVAL_MS', 3600000), 60000),
+    windowHours: envWindowHours(),
+    warningMm: Math.max(envNumber('WEATHER_WARNING_MM', 16), 0),
+    criticalMm: Math.max(envNumber('WEATHER_CRITICAL_MM', 51), 0),
+    cooldownMs: Math.max(envNumber('WEATHER_ALERT_COOLDOWN_MS', 3600000), 0),
+  },
 };
+
+if (cfg.weather.criticalMm <= cfg.weather.warningMm) {
+  throw new Error('WEATHER_CRITICAL_MM must be greater than WEATHER_WARNING_MM');
+}
 
 const RANK = { NO_DATA: -1, NORMAL: 0, WARNING: 1, CRITICAL: 2 };
 const SCENARIOS = ['auto', 'normal', 'heavy_rain'];
 
-// ---------------------------------------------------------------- Trạng thái
+// ---------------------------------------------------------------- Trạng thái hệ thống
 const pool = new Pool(cfg.db);
 let stations = [];                       // thông tin tĩnh các trạm
 const stationByCode = new Map();         // ma_tram -> station
 let zones = [];                          // vùng cảnh báo + danh sách trạm nằm trong vùng
 const latest = new Map();                // ma_tram -> bản đo mới nhất
+let latestWeather = null;
+let weatherStatus = {
+  state: process.env.WEATHER_API_KEY ? 'starting' : 'not_configured',
+  last_attempt_at: null,
+  last_success_at: null,
+  error_code: null,
+};
+let weatherAlertState = { level: 'NORMAL', emitted_at: null };
+let weatherPollInProgress = false;
 let currentScenario = 'auto';
 const stats = { received: 0, accepted: 0, rejected: 0, dbErrors: 0 };
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---------------------------------------------------------------- Nghiệp vụ
+// ---------------------------------------------------------------- Xử lý nghiệp vụ
 /** NORMAL < ngưỡng cảnh báo (20) ; WARNING 20..50 ; CRITICAL > ngưỡng ngập nặng (50). */
 function classify(mucNuoc, st) {
   if (mucNuoc > st.nguong_ngap_nang_cm) return 'CRITICAL';
@@ -93,6 +145,99 @@ async function waitForDb() {
   throw new Error('Không kết nối được database');
 }
 
+function publicWeather() {
+  if (!latestWeather) return null;
+  const { raw_payload, ...weather } = latestWeather;
+  return weather;
+}
+
+async function pollWeather() {
+  if (!cfg.weather.apiKey || weatherPollInProgress) return;
+  weatherPollInProgress = true;
+  const attemptedAt = new Date();
+  weatherStatus = {
+    ...weatherStatus,
+    state: 'loading',
+    last_attempt_at: attemptedAt.toISOString(),
+    error_code: null,
+  };
+  broadcast({ type: 'weather_status', status: weatherStatus });
+
+  let phase = 'api_request';
+  try {
+    const rawPayload = await requestForecast(cfg.weather);
+    phase = 'response_validation';
+    const forecast = normalizeForecast(rawPayload, {
+      lat: cfg.weather.lat,
+      lon: cfg.weather.lon,
+    });
+    forecast.fetched_at = new Date().toISOString();
+    const risk = assessForecastRisk(forecast, {
+      windowHours: cfg.weather.windowHours,
+      warningMm: cfg.weather.warningMm,
+      criticalMm: cfg.weather.criticalMm,
+    });
+
+    const decision = shouldEmitWeatherAlert(
+      risk,
+      weatherAlertState,
+      Date.now(),
+      cfg.weather.cooldownMs,
+    );
+    phase = 'database_write';
+    await saveWeatherForecast(
+      pool,
+      forecast,
+      risk,
+      decision.next.emitted_at === null ? null : new Date(decision.next.emitted_at).toISOString(),
+    );
+    latestWeather = { ...forecast, forecast_at: forecast.current.time, risk };
+    weatherAlertState = decision.next;
+    const successTime = forecast.fetched_at;
+    weatherStatus = {
+      state: 'ok',
+      last_attempt_at: attemptedAt.toISOString(),
+      last_success_at: successTime,
+      error_code: null,
+    };
+
+    broadcast({ type: 'weather', weather: publicWeather(), status: weatherStatus });
+    if (decision.emit) {
+      broadcast({
+        type: 'weather_alert',
+        alert: {
+          ...risk,
+          source: forecast.source,
+          fetched_at: forecast.fetched_at,
+          location: forecast.location.label,
+        },
+      });
+    }
+    log(`Đã cập nhật dự báo thời tiết (${risk.level}) từ ${API_SOURCE}`);
+  } catch (error) {
+    const errorCode = error instanceof WeatherApiError ? error.code : 'internal_error';
+    weatherStatus = {
+      ...weatherStatus,
+      state: latestWeather ? 'degraded' : 'error',
+      error_code: errorCode,
+    };
+    log(`Lấy/lưu dự báo thời tiết thất bại: ${formatWeatherError(error, phase, cfg.weather.apiKey)}`);
+    broadcast({ type: 'weather_status', status: weatherStatus });
+  } finally {
+    weatherPollInProgress = false;
+  }
+}
+
+function startWeatherPolling() {
+  if (!cfg.weather.apiKey) {
+    weatherStatus = { ...weatherStatus, state: 'not_configured' };
+    log('Chưa cấu hình WEATHER_API_KEY; bỏ qua lấy dự báo thời tiết');
+    return;
+  }
+  pollWeather();
+  setInterval(pollWeather, cfg.weather.pollIntervalMs);
+}
+
 async function loadStaticData() {
   const s = await pool.query(`
     SELECT id, ma_tram, ten_tram, ten_khu_vuc,
@@ -133,15 +278,33 @@ async function saveTelemetry(st, reading) {
   );
 }
 
-// ---------------------------------------------------------------- HTTP + WebSocket
+// ---------------------------------------------------------------- HTTP và WebSocket
 const app = express();
 app.use(express.static(cfg.frontendDir));
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', mqtt: mqttClient.connected, scenario: currentScenario, stats });
+  res.json({
+    status: 'ok',
+    mqtt: mqttClient.connected,
+    scenario: currentScenario,
+    weather: weatherStatus,
+    stats,
+  });
 });
 app.get('/api/stations', (req, res) => res.json(stations));
 app.get('/api/zones', (req, res) => res.json(zones));
+app.get('/api/weather', (req, res) => {
+  res.json({ status: weatherStatus, latest: publicWeather() });
+});
+app.get('/api/weather/history', async (req, res) => {
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 24, 1), 100);
+  try {
+    res.json(await listWeatherForecasts(pool, limit));
+  } catch (error) {
+    log('Lỗi truy vấn lịch sử dự báo:', error.message);
+    res.status(500).json({ error: 'Không thể lấy lịch sử dự báo thời tiết' });
+  }
+});
 app.get('/api/history/:ma_tram', async (req, res) => {
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 1000);
   try {
@@ -176,6 +339,8 @@ wss.on('connection', (ws) => {
     readings: Object.fromEntries(latest),
     zoneLevels: computeZoneLevels(),
     scenario: currentScenario,
+    weather: publicWeather(),
+    weatherStatus,
   }));
 
   ws.on('message', (raw) => {
@@ -193,7 +358,7 @@ wss.on('connection', (ws) => {
   });
 });
 
-// ---------------------------------------------------------------- MQTT
+// ---------------------------------------------------------------- Kết nối MQTT
 const mqttClient = mqtt.connect(cfg.mqttUrl, { reconnectPeriod: 2000 });
 
 mqttClient.on('connect', () => {
@@ -249,15 +414,30 @@ mqttClient.on('message', async (topic, buf) => {
   broadcast({ type: 'telemetry', reading, zoneLevels: computeZoneLevels() });
 });
 
-// ---------------------------------------------------------------- Khởi động
+// ---------------------------------------------------------------- Khởi động dịch vụ
 async function main() {
   await waitForDb();
+  await ensureWeatherSchema(pool);
   await loadStaticData();
-  server.listen(cfg.port, () => log(`Backend chạy tại http://localhost:${cfg.port}`));
+  const savedWeather = await loadLatestWeatherForecast(pool);
+  if (savedWeather) {
+    latestWeather = savedWeather.weather;
+    weatherAlertState = savedWeather.alertState;
+    weatherStatus = {
+      state: 'stale',
+      last_attempt_at: null,
+      last_success_at: savedWeather.weather.fetched_at,
+      error_code: null,
+    };
+  }
+  server.listen(cfg.port, () => {
+    log(`Dịch vụ xử lý đang chạy tại http://localhost:${cfg.port}`);
+    startWeatherPolling();
+  });
 }
 
 async function shutdown() {
-  log('Đang tắt backend...');
+  log('Đang dừng dịch vụ xử lý...');
   mqttClient.end(true);
   wss.close();
   server.close();

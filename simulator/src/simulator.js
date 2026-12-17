@@ -1,12 +1,12 @@
 'use strict';
 
 /**
- * Simulator: giả lập 5 trạm đo, publish JSON định kỳ lên
+ * Bộ mô phỏng tạo dữ liệu cho 5 trạm và gửi JSON định kỳ lên:
  *   nhatrang/flood/{ma_tram}/telemetry
- * Kịch bản (đổi qua topic nhatrang/flood/control, payload {"scenario": "..."}):
- *   - auto       : tự lặp  40s bình thường -> 60s mưa lớn -> 20s nước rút
- *   - normal     : mực nước thấp, ổn định
- *   - heavy_rain : mưa lớn, mực nước dâng tới ngưỡng ngập từng trạm
+ * Có thể đổi kịch bản qua chủ đề nhatrang/flood/control với dữ liệu {"scenario": "..."}:
+ *   - auto       : lặp 40 giây bình thường, 60 giây mưa lớn, 20 giây nước rút
+ *   - normal     : giữ mực nước thấp và ổn định
+ *   - heavy_rain : tăng mưa và mực nước theo ngưỡng của từng trạm
  */
 
 const mqtt = require('mqtt');
@@ -19,7 +19,7 @@ const VALID = ['auto', 'normal', 'heavy_rain'];
 let mode = VALID.includes(process.env.SCENARIO) ? process.env.SCENARIO : 'auto';
 const startedAt = Date.now();
 
-// rainTarget: mực nước (cm) mà trạm hướng tới khi mưa lớn
+// Mực nước mục tiêu (cm) của từng trạm trong kịch bản mưa lớn.
 const STATIONS = [
   { ma_tram: 'STN-01', rainTarget: 78 },   // CRITICAL
   { ma_tram: 'STN-02', rainTarget: 58 },   // CRITICAL
@@ -31,7 +31,7 @@ const STATIONS = [
 const rand = (min, max) => min + Math.random() * (max - min);
 const round1 = (x) => Math.round(x * 10) / 10;
 
-/** Thời gian theo múi giờ Việt Nam, ví dụ 2026-12-04T09:30:00.123+07:00 */
+/** Trả về thời gian theo múi giờ Việt Nam, ví dụ 2026-12-04T09:30:00.123+07:00. */
 function nowVN() {
   return new Date(Date.now() + 7 * 3600 * 1000).toISOString().replace('Z', '+07:00');
 }

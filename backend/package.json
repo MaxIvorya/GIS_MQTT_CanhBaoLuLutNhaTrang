@@ -4,10 +4,12 @@
   "description": "Backend nhận MQTT, phân loại cảnh báo, lưu PostGIS và đẩy WebSocket - Đồ án Cảnh báo lũ lụt Nha Trang",
   "main": "src/server.js",
   "scripts": {
-    "start": "node src/server.js"
+    "start": "node src/server.js",
+    "test": "node --test src/*.test.js"
   },
   "engines": { "node": ">=18" },
   "dependencies": {
+    "dotenv": "^16.4.7",
     "express": "^4.21.0",
     "mqtt": "^5.10.0",
     "pg": "^8.13.0",
